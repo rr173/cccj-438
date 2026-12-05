@@ -11,6 +11,7 @@ from .audit import sanitize_trace
 from .disbursement import DisbursementMixin
 from .engine import Engine, ResolutionError
 from .reconciliation import ReconciliationMixin
+from .recovery import RecoveryMixin
 from .errors import ServiceError
 from .expressions import (
     assign_unique_ref_ids,
@@ -21,7 +22,7 @@ from .expressions import (
 from .storage import Storage, new_id, utc_now
 
 
-class Service(DisbursementMixin, ReconciliationMixin):
+class Service(DisbursementMixin, ReconciliationMixin, RecoveryMixin):
     def __init__(self, db_path: str = ":memory:"):
         self.db = Storage(db_path)
         self.engine = Engine(self.db)

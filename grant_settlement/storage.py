@@ -166,6 +166,7 @@ CREATE TABLE IF NOT EXISTS fund_batches (
     batch_id TEXT PRIMARY KEY,
     total_cents INTEGER NOT NULL CHECK(total_cents >= 0),
     scope_json TEXT NOT NULL,
+    offset_enabled INTEGER NOT NULL DEFAULT 0 CHECK(offset_enabled IN (0, 1)),
     status TEXT NOT NULL DEFAULT 'active',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
@@ -391,6 +392,94 @@ CREATE TABLE IF NOT EXISTS reconciliation_events (
     payload_json TEXT NOT NULL,
     created_at TEXT NOT NULL
 );
+
+-- ---------------------------------------------------------------------------
+-- Debt recovery and grant offset.  A recovery order is registered by finance
+-- against an already-effective recovery decision; its principal is fixed.
+-- Actual repayments arrive with a unique receipt number and may be registered
+-- in several instalments.  An offset settlement applies part of a *pending*
+-- disbursement request to the same institution's recovery order immediately;
+-- the cash remainder (if any) becomes an ordinary bank instruction.  Offset
+-- consumption is permanent and is counted against the same fund batch balance
+-- as cash, but bank rejections/returns only ever release the cash part.
+-- ---------------------------------------------------------------------------
+
+CREATE TABLE IF NOT EXISTS recovery_orders (
+    recovery_no TEXT PRIMARY KEY,
+    decision_ref TEXT NOT NULL,
+    decision_effective_date TEXT,
+    debtor_org TEXT NOT NULL REFERENCES orgs(org_id),
+    principal_cents INTEGER NOT NULL CHECK(principal_cents > 0),
+    status TEXT NOT NULL DEFAULT 'open', -- open, settled
+    event_seq INTEGER,
+    operation_key TEXT,
+    actor_org TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    settled_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_recovery_orders_debtor
+    ON recovery_orders(debtor_org, created_at);
+CREATE INDEX IF NOT EXISTS idx_recovery_orders_status
+    ON recovery_orders(status, created_at);
+
+CREATE TABLE IF NOT EXISTS recovery_payments (
+    receipt_no TEXT PRIMARY KEY,
+    recovery_no TEXT NOT NULL REFERENCES recovery_orders(recovery_no),
+    amount_cents INTEGER NOT NULL CHECK(amount_cents > 0),
+    event_seq INTEGER NOT NULL,
+    payload_fingerprint TEXT NOT NULL,
+    result_json TEXT NOT NULL,
+    actor_org TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_recovery_payments_order
+    ON recovery_payments(recovery_no, created_at);
+
+CREATE TABLE IF NOT EXISTS offset_settlements (
+    offset_id TEXT PRIMARY KEY,
+    request_id TEXT NOT NULL REFERENCES disbursement_requests(request_id),
+    signoff_id TEXT NOT NULL REFERENCES signoffs(signoff_id),
+    recovery_no TEXT NOT NULL REFERENCES recovery_orders(recovery_no),
+    debtor_org TEXT NOT NULL,
+    offset_cents INTEGER NOT NULL CHECK(offset_cents > 0),
+    cash_cents INTEGER NOT NULL CHECK(cash_cents >= 0),
+    instruction_id TEXT,
+    operation_key TEXT,
+    event_seq INTEGER NOT NULL,
+    actor_org TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_offset_settlements_request
+    ON offset_settlements(request_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_offset_settlements_recovery
+    ON offset_settlements(recovery_no, created_at);
+CREATE INDEX IF NOT EXISTS idx_offset_settlements_signoff
+    ON offset_settlements(signoff_id, created_at);
+
+CREATE TABLE IF NOT EXISTS offset_settlement_lines (
+    line_id TEXT PRIMARY KEY,
+    offset_id TEXT NOT NULL REFERENCES offset_settlements(offset_id) ON DELETE CASCADE,
+    batch_id TEXT NOT NULL REFERENCES fund_batches(batch_id),
+    amount_cents INTEGER NOT NULL CHECK(amount_cents > 0),
+    created_at TEXT NOT NULL,
+    UNIQUE(offset_id, batch_id)
+);
+CREATE INDEX IF NOT EXISTS idx_offset_lines_offset
+    ON offset_settlement_lines(offset_id);
+CREATE INDEX IF NOT EXISTS idx_offset_lines_batch
+    ON offset_settlement_lines(batch_id);
+
+CREATE TABLE IF NOT EXISTS recovery_events (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    event_type TEXT NOT NULL,
+    actor_org TEXT,
+    ref_no TEXT,
+    payload_json TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_recovery_events_type
+    ON recovery_events(event_type, seq);
 """
 
 
@@ -402,7 +491,17 @@ class Storage:
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA foreign_keys = ON")
         self.conn.executescript(SCHEMA)
+        self._migrate()
         self.conn.commit()
+
+    def _migrate(self) -> None:
+        """Add columns introduced after the first schema release to old DBs."""
+        columns = {row["name"] for row in self.conn.execute("PRAGMA table_info(fund_batches)")}
+        if "offset_enabled" not in columns:
+            self.conn.execute(
+                "ALTER TABLE fund_batches ADD COLUMN offset_enabled "
+                "INTEGER NOT NULL DEFAULT 0"
+            )
 
     def close(self) -> None:
         with self.lock:
@@ -1074,3 +1173,127 @@ class Storage:
         item = dict(row)
         item["result"] = json.loads(item.pop("result_json"))
         return item
+
+    # ------------------------------------------------------------- recovery
+    def get_recovery_order(self, recovery_no: str) -> dict[str, Any] | None:
+        row = self._one("SELECT * FROM recovery_orders WHERE recovery_no=?", (recovery_no,))
+        return dict(row) if row else None
+
+    def list_recovery_orders(self, debtor_org: str | None = None) -> list[dict[str, Any]]:
+        if debtor_org:
+            rows = self._all(
+                "SELECT * FROM recovery_orders WHERE debtor_org=? ORDER BY created_at, rowid",
+                (debtor_org,),
+            )
+        else:
+            rows = self._all("SELECT * FROM recovery_orders ORDER BY created_at, rowid")
+        return [dict(r) for r in rows]
+
+    def get_recovery_payment(self, receipt_no: str) -> dict[str, Any] | None:
+        row = self._one("SELECT * FROM recovery_payments WHERE receipt_no=?", (receipt_no,))
+        if not row:
+            return None
+        item = dict(row)
+        item["result"] = json.loads(item.pop("result_json"))
+        return item
+
+    def list_recovery_payments(self, recovery_no: str | None = None) -> list[dict[str, Any]]:
+        if recovery_no:
+            rows = self._all(
+                "SELECT * FROM recovery_payments WHERE recovery_no=? ORDER BY rowid",
+                (recovery_no,),
+            )
+        else:
+            rows = self._all("SELECT * FROM recovery_payments ORDER BY rowid")
+        result = []
+        for row in rows:
+            item = dict(row)
+            item.pop("result_json", None)
+            result.append(item)
+        return result
+
+    def get_offset_settlement(self, offset_id: str) -> dict[str, Any] | None:
+        row = self._one("SELECT * FROM offset_settlements WHERE offset_id=?", (offset_id,))
+        return dict(row) if row else None
+
+    def list_offset_settlements(
+        self,
+        *,
+        request_id: str | None = None,
+        recovery_no: str | None = None,
+        signoff_id: str | None = None,
+        debtor_org: str | None = None,
+    ) -> list[dict[str, Any]]:
+        where: list[str] = []
+        params: list[Any] = []
+        if request_id:
+            where.append("request_id=?")
+            params.append(request_id)
+        if recovery_no:
+            where.append("recovery_no=?")
+            params.append(recovery_no)
+        if signoff_id:
+            where.append("signoff_id=?")
+            params.append(signoff_id)
+        if debtor_org:
+            where.append("debtor_org=?")
+            params.append(debtor_org)
+        sql = "SELECT * FROM offset_settlements"
+        if where:
+            sql += " WHERE " + " AND ".join(where)
+        sql += " ORDER BY event_seq, rowid"
+        return [dict(r) for r in self._all(sql, tuple(params))]
+
+    def list_offset_settlement_lines(self, offset_id: str | None = None) -> list[dict[str, Any]]:
+        if offset_id:
+            rows = self._all(
+                "SELECT * FROM offset_settlement_lines WHERE offset_id=? ORDER BY batch_id",
+                (offset_id,),
+            )
+        else:
+            rows = self._all(
+                "SELECT * FROM offset_settlement_lines ORDER BY offset_id, batch_id"
+            )
+        return [dict(r) for r in rows]
+
+    def sum_offset_settlement_lines(self, batch_id: str) -> int:
+        row = self._one(
+            "SELECT COALESCE(SUM(amount_cents), 0) AS total "
+            "FROM offset_settlement_lines WHERE batch_id=?",
+            (batch_id,),
+        )
+        return int(row["total"]) if row else 0
+
+    def next_recovery_event(
+        self,
+        conn: sqlite3.Connection,
+        event_type: str,
+        actor_org: str | None,
+        ref_no: str | None,
+        payload: dict[str, Any],
+        now: str,
+    ) -> int:
+        """Append one recovery-domain history event; its seq is the global order."""
+        cur = conn.execute(
+            """
+            INSERT INTO recovery_events(event_type, actor_org, ref_no, payload_json, created_at)
+            VALUES(?,?,?,?,?)
+            """,
+            (
+                event_type,
+                actor_org,
+                ref_no,
+                json.dumps(payload, ensure_ascii=False, sort_keys=True),
+                now,
+            ),
+        )
+        return int(cur.lastrowid)
+
+    def list_recovery_events(self) -> list[dict[str, Any]]:
+        rows = self._all("SELECT * FROM recovery_events ORDER BY seq")
+        result = []
+        for row in rows:
+            item = dict(row)
+            item["payload"] = json.loads(item.pop("payload_json"))
+            result.append(item)
+        return result

@@ -453,9 +453,14 @@ grant_settlement/
   storage.py       # SQLite schema、事务、仓储
   engine.py        # 固定/跟随递归、循环检测、共享检查、谱系构建
   audit.py         # 直接/间接来源分类与行级脱敏
+  allocation.py    # 用途感知的批次联合最大流求解
   service.py       # 批次、试算、权限、签核工作流和并发校验
+  disbursement.py  # 资金批次、拨付申请、银行指令与回执
+  reconciliation.py# 支出票据与到账回执核销、降额冲减
+  recovery.py      # 追缴单、分次还款、补助冲抵结算
   server.py        # stdlib HTTP 路由与 JSON 错误边界
   demo.py          # 可复现种子链与 HTTP 端到端场景
+  disbursement_demo.py / reconciliation_demo.py / recovery_demo.py
   tests/           # unittest 语义和 HTTP 集成测试
 ```
 
@@ -499,6 +504,7 @@ PUT  /api/fund-batches/{id}       # 调整总额/用途范围，仅财务
 {
   "batch_id": "fb_q4_alliance",
   "total_cents": 500000,
+  "offset_enabled": false,
   "scope": [
     {"org_id": "gamma", "purpose": "q4-settle"},
     {"org_id": "beta", "purpose": "q4-match"}
@@ -507,17 +513,23 @@ PUT  /api/fund-batches/{id}       # 调整总额/用途范围，仅财务
 }
 ```
 
+`offset_enabled` 可选，默认 `false`：关闭的批次只可付银行款；启用后还可承接 §10 的补助冲抵。
+运行时可用 `POST /api/fund-batches/{id}/offset-eligibility`（body `{"enabled": true}`）切换。
+
 批次视图含：
 
+- `offset_enabled`：是否允许冲抵出资（旧库启动时自动补列，默认关闭）；
 - `bank_unresolved_cents`：已送银行、尚无明确回执的金额；
 - `net_paid_cents`：到账金额减去已核实退回金额；
-- `balance_cents = total_cents - bank_unresolved_cents - net_paid_cents`；
+- `offset_cents`：已确认补助冲抵在本批次的永久消耗；
+- `balance_cents = total_cents - bank_unresolved_cents - net_paid_cents - offset_cents`；
 - `pending_reserved_cents` 与 `available_after_pending_cents`。
 
-调整规则：若新总额低于 `bank_unresolved_cents + net_paid_cents`，返回
+调整规则：若新总额低于 `bank_unresolved_cents + net_paid_cents + offset_cents`，返回
 `409 BATCH_TOTAL_BELOW_COMMITMENTS`；若把新总额/用途范围代入后，**任一待送申请**
 （包括当前由其他批次出资的）不再能与其他待送申请同时付足，返回
-`409 ADJUSTMENT_BREAKS_PENDING_REQUESTS`。成功调整会整体重解待送分配的批次归属。
+`409 ADJUSTMENT_BREAKS_PENDING_REQUESTS`。成功调整会整体重解待送分配的批次归属，
+重解供给同样扣除已冲抵金额。
 已送明细固定在其原批次，不因后续用途变化而移动；只有仍可重排的待送部分受影响。
 
 ### 8.2 受理拨款申请
@@ -614,9 +626,11 @@ GET /api/disbursement/overview           # 财务总览：批次、待送、指�
 
 受理、撤销、换批、调整、送付、记回执都在同一 `Storage.lock` + `BEGIN IMMEDIATE`
 写事务内完成，因此并发结果等价于某个完整先后顺序；重启后未决指令与回执仍可继续处理。
-新增表：`fund_batches`、`fund_batch_adjustments`、`disbursement_requests`、
-`pending_allocations`、`bank_instructions`、`bank_instruction_lines`、
-`bank_receipts`、`disbursement_operations`（幂等结果存档）。
+新增表：`fund_batches`（含 `offset_enabled` 列）、`fund_batch_adjustments`、
+`disbursement_requests`、`pending_allocations`、`bank_instructions`、
+`bank_instruction_lines`、`bank_receipts`、`disbursement_operations`（幂等结果存档）；
+追缴冲抵另增 `recovery_orders`、`recovery_payments`、`offset_settlements`、
+`offset_settlement_lines`、`recovery_events`，见 §10。
 
 ### 8.8 复跑示例
 
@@ -777,3 +791,215 @@ python3 -m unittest grant_settlement.tests.test_reconciliation -v
 3. 票据从 800 降到 600，再冲减最近确认单据的票据侧 100 分并释放其回执侧 100 分；
 4. 票据再调高到 900，已冲减金额不恢复；
 5. 展示机构视角只看到本机构票据、财务专属读取受限，以及总览与历史事件。
+
+## 10. 追缴与补助冲抵（用未来应发补助收回机构欠款）
+
+在既有拨付与支出核销之外，新增独立的**追缴单**与**补助冲抵结算**工作流：联盟财务依据
+已生效的追缴决定登记唯一追缴单（欠款机构 + 本金，整数分）；机构的实际还款凭唯一收款号
+分次登记；财务可把一笔**待送**拨付申请的一部分用于清偿**同一机构**的一张追缴单，冲抵
+立即生效，余款才生成普通银行指令。追缴单独立于原来的银行退回与支出核销：还款不是银行
+回执，冲抵也不产生银行付款、不进入票据核销。调用者身份仍由 `X-Actor-Org` /
+`X-Actor-Role` 携带；全部追缴/冲抵写操作要求 `role=admin`（联盟财务），机构只能读取
+本机构相关数据，资金批次明细仍仅财务开放。
+
+### 10.1 追缴单
+
+```text
+POST /api/recovery-orders
+GET  /api/recovery-orders              # 财务看全部；机构仅本机构
+GET  /api/recovery-orders/{recovery_no}
+```
+
+```json
+{
+  "recovery_no": "rcv_gamma_2026q4",
+  "decision_ref": "DEC-RECOVERY-2026Q4-01",
+  "decision_effective_date": "2026-12-01",
+  "debtor_org": "gamma",
+  "principal_cents": 12000,
+  "idempotency_key": "recovery-order-gamma-q4"
+}
+```
+
+- `recovery_no` 可省略，省略时生成 `rcv_...`；单号唯一，重复登记返回
+  `409 RECOVERY_ORDER_EXISTS`；带 `idempotency_key` 的重送按既有规则原样回放或
+  `409 IDEMPOTENCY_CONFLICT`。
+- `decision_ref` 是系统外**已生效追缴决定**的编号（必填），`debtor_org` 必须是已登记机构。
+- 追缴单视图给出 `principal_cents`、`paid_cents`（实收还款）、`offset_cents`
+  （补助冲抵）、`settled_cents`、`remaining_cents`、`status`（`open`/`settled`）、
+  `settled_at`，以及完整 `payments` 与 `offset_settlements` 明细。
+
+### 10.2 实际还款（唯一收款号，可分次）
+
+```text
+POST /api/recovery-orders/{recovery_no}/payments
+POST /api/recovery-payments            # 等价入口，body 中带 recovery_no
+GET  /api/recovery-payments?recovery_no=
+```
+
+```json
+{"receipt_no": "recovery-cash-0001", "amount_cents": 2000}
+```
+
+- 每次金额必须为正整数分；`receipt_no` 是唯一收款号，也是天然幂等键：同号同内容重送
+  返回当时结果并标 `replayed: true`；同号改内容返回 `409 IDEMPOTENCY_CONFLICT`。
+- 累计清偿 = 历次还款 + 历次冲抵，任何时刻不得超过本金；超额返回
+  `409 RECOVERY_OVERPAYMENT`，`details` 含 `principal_cents/settled_cents/remaining_cents/
+  requested_cents`。
+- 本金被还清后单据为 `settled`，此后还款或冲抵均被拒绝。
+- 还款写操作与冲抵结算在同一把进程锁 + `BEGIN IMMEDIATE` 事务内对同一欠款余额串行封顶，
+  因此并发的还款与冲抵总能按某个完整先后顺序解释。
+
+### 10.3 批次冲抵资格与共用余额
+
+`fund_batches` 新增 `offset_enabled`（INTEGER 布尔，默认 `0`；已存在的数据库启动时自动
+`ALTER TABLE` 补列）。创建批次时可传 `"offset_enabled": true`，或事后切换：
+
+```text
+POST /api/fund-batches/{batch_id}/offset-eligibility
+{"enabled": true, "idempotency_key": "toggle-offset-fb-q4"}
+```
+
+- **未设置的批次默认为只可付银行款**；只有 `offset_enabled=true` 且 `scope` 含
+  `(欠款机构, 用途)` 的批次能承接冲抵。
+- 现金与冲抵都必须符合批次原机构/用途限制，并共用该批次可用余额：
+
+  ```text
+  balance_cents = total_cents
+                - bank_unresolved_cents
+                - net_paid_cents
+                - offset_cents
+  ```
+
+  批次视图新增 `offset_enabled` 与 `offset_cents`。
+- 批次调整的总额下限加入已冲抵：`total >= bank_unresolved + net_paid + offset`，
+  否则 `409 BATCH_TOTAL_BELOW_COMMITMENTS`（details 带 `offset_cents` 与
+  `minimum_total_cents`）；调整后的待送联合重解同样扣除 `offset_cents`，若会使任一
+  待送申请（含其他批次出资的）无法同时付足，返回
+  `409 ADJUSTMENT_BREAKS_PENDING_REQUESTS`。
+- 结算确认的冲抵批次与金额是不可变行；之后批次改总额/改用途、新增批次或新拨款都仍把
+  已冲抵金额计入占用，不会移动或消除历史冲抵。
+
+### 10.4 结算待送申请：冲抵 + 现金余款
+
+```text
+POST /api/disbursements/{request_id}/offset-settle
+POST /api/offset-settlements           # 等价别名，body 带 request_id
+GET  /api/offset-settlements?recovery_no=&request_id=&signoff_id=
+```
+
+```json
+{
+  "recovery_no": "rcv_gamma_2026q4",
+  "offset_cents": 6000,
+  "offset_allocations": [{"batch_id": "fb_offset_q4", "amount_cents": 6000}],
+  "idempotency_key": "offset-settle-r1"
+}
+```
+
+规则与原子性：
+
+1. 申请必须是 `pending`；追缴单的欠款机构必须等于申请的收款机构，否则
+   `409 RECOVERY_ORG_MISMATCH`。
+2. 冲抵额为正，且 `offset_cents <= 申请金额`、`offset_cents <= 追缴单尚欠本金`；
+   违例分别返回 `409 OFFSET_EXCEEDS_REQUEST`、
+   `409 OFFSET_EXCEEDS_RECOVERY_REMAINING`。
+3. `offset_allocations` 可选：给出时强制冲抵的批次拆分（各行正金额、同批次合并、
+   合计必须等于冲抵额，否则 `400 OFFSET_ALLOCATION_TOTAL_MISMATCH`），并逐批校验
+   存在、已启用冲抵、scope 匹配与余额充足；省略时由求解器自动分配。
+4. 结算把**冲抵需求（仅合格批次）、本次现金差额 `申请额-冲抵额`、以及全部其他待送
+   申请**放进同一个用途感知最大流/最小费用求解（复用 `allocation.py`），一次性保证
+   本次现金差额与其他待送申请在各自 scope 下同时有资金兑现。显式强制拆分走
+   `allocate_with_forced`，其余申请仍联合求解。
+5. 全部写入在一个 `BEGIN IMMEDIATE` 事务内完成：写 `offset_settlements` 与
+   `offset_settlement_lines`、立即增加追缴单已清偿额并重算状态、现金余款生成普通
+   `bank_instructions`/`bank_instruction_lines`（沿用原表与回执接口）、删除本申请
+   旧的 `pending_allocations` 并把其他待送申请的分配重写为联合解。
+6. 任一步不可行（无合格批次 `409 OFFSET_BATCH_NOT_ELIGIBLE`、容量/用途不足
+   `409 OFFSET_SETTLEMENT_UNFUNDABLE`，details 含 `causing_code`）整笔回滚：申请仍为
+   `pending`、追缴欠款不变、资金分配维持原状，失败的幂等键不存档，可修正后用同键重试。
+7. 部分冲抵：申请变为 `sent`，响应含新银行指令，现金部分继续走
+   `POST /api/bank-instructions/{id}/receipts`。**全额冲抵**（冲抵额=申请额）时不生成
+   银行指令，申请状态为 `offset_settled`；普通送付与撤销只接受 `pending`，再送付返回
+   `409 REQUEST_NOT_PENDING`。
+8. 结算写操作带 `idempotency_key`：同键同内容重放返回当时完整结果（含 `offset_id`、
+   `instruction_id` 与 `replayed: true`）；同键改内容返回
+   `409 IDEMPOTENCY_CONFLICT`。
+
+响应中的 `offset_settlement` 对财务给出每笔结算在各批次的**冲抵**明细
+（`offset_allocations`）与**现金**明细（`cash_allocations`，含指令行号/批次/金额/
+状态），并内联完整 `instruction` 视图。
+
+### 10.5 与银行拒付、退回和签核额度的关系
+
+- 冲抵在结算获准的瞬间生效且永久有效；其后现金指令上的 `arrival`/`rejection`/
+  `return` 只作用于现金部分：拒付与退回按 §8.4 释放**原现金批次**与**原签核单**的
+  对应额度，释放后的额度可用于新申请（回执写入后会重解整个待送集合）。
+- 冲抵已清偿的欠款金额、批次 `offset_cents` 不随后续银行拒付或退回而减少；冲抵批次
+  行也不会因批次调整而移动。
+- 签核进度 `GET /api/payouts/signoffs/{signoff_id}` 新增 `offset_cents`；
+  `committed_cents` 仍为「每张未撤销申请金额 − 该申请回执拒付 − 退回」，所以一笔
+  含冲抵的申请即使现金部分全部被拒，仍永久保留冲抵部分的签核占用。
+- 银行只处理真实付款：冲抵不是银行付款，不产生 `bank_receipts`；§9 支出核销仍只接受
+  真实 `arrival` 回执，冲抵金额不能用于票据核销。
+
+### 10.6 查询与权限
+
+- `GET /api/recovery-orders/{recovery_no}` 与列表：财务可见全部并含批次级冲抵/现金
+  拆分；欠款机构任意角色（member/auditor/owner）只可见本机构追缴单，机构视图移除
+  `offset_allocations` 等批次接线，内联指令改用 `_payee_instruction_view` 脱敏
+  （无 `batch_id`），但保留金额、状态、指令号与清偿明细。
+- `GET /api/recovery/overview` 仅财务（机构访问 `403 FINANCE_ONLY`）：追缴单、
+  还款、冲抵结算、全部批次视图与 `recovery_events` 顺序流。
+- 其他机构读取他机构追缴单返回 `403 RECOVERY_READ_FORBIDDEN`；非 admin 办理任何
+  追缴/还款/冲抵写操作返回 `403 FINANCE_ADMIN_REQUIRED`。
+- 机构的补助进度仍走 §8.5 的 `/api/payouts/signoffs/...` 与 `/api/disbursements/...`
+  （本机构收款），其申请视图中的 `offset_settlement` 块同样对机构脱敏批次。
+
+### 10.7 并发、顺序与持久化
+
+新增表：`recovery_orders`、`recovery_payments`、`offset_settlements`、
+`offset_settlement_lines`、`recovery_events`；`fund_batches` 增加 `offset_enabled`；
+冲抵/资格切换的幂等结果复用 `disbursement_operations`。每次追缴登记、还款、资格切换、
+冲抵结算都在 `recovery_events` 取得全局递增 `seq`（并写入记录的 `event_seq`）。
+结算与普通送付、还款、批次调整共用同一把可重入锁与 `BEGIN IMMEDIATE` 事务，任意并发
+结果都等价于某个完整的「谁先提交」顺序；SQLite 落盘后重启可继续查询单据、明细、事件，
+并继续登记还款或处理现金指令回执（测试覆盖重启后续写）。
+
+### 10.8 可复跑 HTTP 示例
+
+```bash
+# 全新库进程内完整剧本（带断言）
+python3 -m grant_settlement.recovery_demo --db /tmp/grant-recovery.db
+
+# 一键：启动全新 HTTP 服务（端口 8010、临时库）→ 跑 HTTP 剧本 → 自动停服
+./scripts/run_recovery_demo.sh
+
+# 或手动两步（也可对 --seed 启动的服务复跑，剧本自带独立机构与签核）
+python3 app.py --seed --port 8000 --db /tmp/recovery-http.db &
+python3 -m grant_settlement.recovery_demo --check-url http://127.0.0.1:8000
+
+# 新增测试 / 全部测试
+python3 -m unittest grant_settlement.tests.test_recovery -v
+./scripts/run_tests.sh
+```
+
+剧本（单位：分）展示同一笔补助同时清偿欠款与付出现款，以及银行不能全额兑现时剩余可
+申请额的变化：
+
+1. 新建机构 `harbor` 并冻结 20000 的补助签核；登记追缴单本金 12000（决定
+   `DEC-RECOVERY-2026Q4-*`）。
+2. 凭唯一收款号先还 2000（余欠 10000）；演示同号重放、同号改内容冲突、超额 10001 被拒。
+3. 建批次 `fb_cash`（9000，默认只付银行）与 `fb_off`（10000，默认关闭冲抵）；
+   10000 的拨付申请首次指定 6000 冲抵因无合格批次被拒，申请/欠款/分配零改动。
+4. 启用 `fb_off` 冲抵资格后重新结算：6000 冲抵分给 `fb_off`、4000 现金分给 `fb_cash`，
+   冲抵立即清偿（余欠 4000），4000 现金余款立即生成银行指令；结算后签核
+   `remaining_applyable_cents = 20000 - 10000 = 10000`。
+5. 银行对 4000 现金只兑现 1000：`arrival 1000` + `rejection 3000`。被拒 3000 释放
+   现金批次与签核额度，`remaining_applyable` 变为 **13000**；冲抵 6000 与欠款余额
+   （仍欠 4000）不受影响，`fb_cash` 余额回升到 8000（1000 到账为净付）。
+6. 第二笔 4000 申请全额冲抵剩余 4000 欠款：无银行指令、申请状态 `offset_settled`、
+   普通送付被拒；追缴单结清；最终签核占用 11000（R1：6000 冲抵 + 1000 到账，拒付
+   释放 3000；R2：4000 全冲抵），`remaining_applyable = 9000`。
+7. 演示 harbor 机构视角只见本机构单据且批次号被脱敏、他机构 403、财务总览与事件顺序、
+   冲抵操作重放/改内容冲突，以及测试中的重启续查与并发还款封顶。

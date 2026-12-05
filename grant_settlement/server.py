@@ -168,6 +168,17 @@ class GrantHTTPHandler(BaseHTTPRequestHandler):
                             "POST /api/reconciliations/{id}/confirm",
                             "GET /api/reconciliations/{id}/reductions",
                             "GET /api/reconciliation/overview",
+                            "POST /api/recovery-orders",
+                            "GET /api/recovery-orders",
+                            "GET /api/recovery-orders/{recovery_no}",
+                            "POST /api/recovery-orders/{recovery_no}/payments",
+                            "POST /api/recovery-payments",
+                            "GET /api/recovery-payments",
+                            "POST /api/disbursements/{id}/offset-settle",
+                            "POST /api/offset-settlements",
+                            "GET /api/offset-settlements",
+                            "POST /api/fund-batches/{id}/offset-eligibility",
+                            "GET /api/recovery/overview",
                         ],
                         "actor_headers": ["X-Actor-Org", "X-Actor-Role"],
                     },
@@ -320,6 +331,28 @@ class GrantHTTPHandler(BaseHTTPRequestHandler):
                 self._send_json(200, svc.get_reconciliation(tail, actor))
                 return
 
+            # ----------------------------------------------------- recovery/offset
+            if path == "/api/recovery/overview":
+                self._send_json(200, svc.recovery_overview(actor))
+                return
+
+            if path == "/api/recovery-orders":
+                self._send_json(200, svc.list_recovery_orders(actor))
+                return
+
+            if path.startswith("/api/recovery-orders/"):
+                recovery_no = path[len("/api/recovery-orders/") :]
+                self._send_json(200, svc.get_recovery_order(recovery_no, actor))
+                return
+
+            if path == "/api/recovery-payments":
+                self._send_json(200, svc.list_recovery_payments(actor, query))
+                return
+
+            if path == "/api/offset-settlements":
+                self._send_json(200, svc.list_offset_settlements(actor, query))
+                return
+
             self._send_json(404, {"error": {"code": "NOT_FOUND", "message": f"unknown path {path}"}})
         except ServiceError as exc:
             self._send_error(exc)
@@ -414,6 +447,56 @@ class GrantHTTPHandler(BaseHTTPRequestHandler):
             if path.startswith("/api/reconciliations/") and path.endswith("/confirm"):
                 reconciliation_id = path[len("/api/reconciliations/") : -len("/confirm")]
                 self._send_json(200, svc.confirm_reconciliation(reconciliation_id, body, actor))
+                return
+
+            # ----------------------------------------------------- recovery/offset
+            if path == "/api/recovery-orders":
+                self._send_json(201, svc.create_recovery_order(body, actor))
+                return
+
+            if path == "/api/recovery-payments":
+                recovery_no = body.get("recovery_no")
+                if not isinstance(recovery_no, str) or not recovery_no.strip():
+                    raise ServiceError(
+                        400, "INVALID_RECOVERY_PAYMENT", "recovery_no is required in body"
+                    )
+                self._send_json(
+                    201, svc.register_recovery_payment(recovery_no.strip(), body, actor)
+                )
+                return
+
+            if path.startswith("/api/recovery-orders/") and path.endswith("/payments"):
+                recovery_no = path[len("/api/recovery-orders/") : -len("/payments")]
+                self._send_json(
+                    201, svc.register_recovery_payment(recovery_no, body, actor)
+                )
+                return
+
+            if path == "/api/offset-settlements":
+                request_id = body.get("request_id")
+                if not isinstance(request_id, str) or not request_id.strip():
+                    raise ServiceError(
+                        400, "INVALID_OFFSET_SETTLEMENT", "request_id is required in body"
+                    )
+                self._send_json(
+                    201, svc.settle_disbursement_offset(request_id.strip(), body, actor)
+                )
+                return
+
+            if path.startswith("/api/disbursements/") and path.endswith("/offset-settle"):
+                request_id = path[len("/api/disbursements/") : -len("/offset-settle")]
+                self._send_json(
+                    201, svc.settle_disbursement_offset(request_id, body, actor)
+                )
+                return
+
+            if path.startswith("/api/fund-batches/") and path.endswith(
+                "/offset-eligibility"
+            ):
+                batch_id = path[len("/api/fund-batches/") : -len("/offset-eligibility")]
+                self._send_json(
+                    200, svc.set_batch_offset_eligibility(batch_id, body, actor)
+                )
                 return
 
             self._send_json(404, {"error": {"code": "NOT_FOUND", "message": f"unknown path {path}"}})

@@ -211,13 +211,24 @@ class DisbursementMixin:
                 net -= amount
         return net
 
+    def _batch_offset_total(self, batch_id: str) -> int:
+        """Grant money permanently consumed by confirmed recovery offsets."""
+        return self.db.sum_offset_settlement_lines(batch_id)
+
     def _batch_balance(self, batch_id: str, total_cents: int | None = None) -> int:
         total = (
             total_cents
             if total_cents is not None
             else int(self.db.get_fund_batch(batch_id)["total_cents"])
         )
-        return total - self._batch_unresolved(batch_id) - self._batch_net_paid(batch_id)
+        # Confirmed offsets are immediate, irreversible consumption exactly
+        # like net paid money; bank rejections/returns never touch them.
+        return (
+            total
+            - self._batch_unresolved(batch_id)
+            - self._batch_net_paid(batch_id)
+            - self._batch_offset_total(batch_id)
+        )
 
     def _request_buckets(self) -> dict[str, dict[str, int]]:
         result: dict[str, dict[str, int]] = {}
@@ -272,6 +283,11 @@ class DisbursementMixin:
             scope = normalize_scope(payload.get("scope"))
         except ValueError as exc:
             raise ServiceError(400, "INVALID_FUND_BATCH", str(exc)) from exc
+        offset_enabled = payload.get("offset_enabled", False)
+        if not isinstance(offset_enabled, bool):
+            raise ServiceError(
+                400, "INVALID_FUND_BATCH", "offset_enabled must be a JSON boolean"
+            )
 
         batch_id = payload.get("batch_id") or new_id("fb")
         if not isinstance(batch_id, str) or not batch_id.strip():
@@ -279,7 +295,12 @@ class DisbursementMixin:
         batch_id = batch_id.strip()
 
         key = payload.get("idempotency_key")
-        normalized = {"batch_id": batch_id, "total_cents": total, "scope": scope}
+        normalized = {
+            "batch_id": batch_id,
+            "total_cents": total,
+            "scope": scope,
+            "offset_enabled": offset_enabled,
+        }
         replay = self._replay_or_conflict(key, "create_fund_batch", normalized)
         if replay is not None:
             return replay
@@ -298,13 +319,15 @@ class DisbursementMixin:
             conn.execute(
                 """
                 INSERT INTO fund_batches(
-                    batch_id, total_cents, scope_json, status, created_at, updated_at
-                ) VALUES(?,?,?,?,?,?)
+                    batch_id, total_cents, scope_json, offset_enabled, status,
+                    created_at, updated_at
+                ) VALUES(?,?,?,?,?,?,?)
                 """,
                 (
                     batch_id,
                     total,
                     json.dumps(scope, ensure_ascii=False, sort_keys=True),
+                    1 if offset_enabled else 0,
                     "active",
                     now,
                     now,
@@ -359,19 +382,24 @@ class DisbursementMixin:
             target_total = new_total if new_total is not None else int(current["total_cents"])
             target_scope = new_scope if new_scope is not None else current["scope"]
 
-            # Outstanding bank money and net paid must always stay backed.
+            # Outstanding bank money, net paid and confirmed offsets must all
+            # stay backed.  Offset consumption is permanent even if the batch
+            # scope or total is later adjusted.
             outstanding = self._batch_unresolved(batch_id)
             net_paid = self._batch_net_paid(batch_id)
-            minimum = outstanding + net_paid
+            offset_total = self._batch_offset_total(batch_id)
+            minimum = outstanding + net_paid + offset_total
             if target_total < minimum:
                 raise ServiceError(
                     409,
                     "BATCH_TOTAL_BELOW_COMMITMENTS",
-                    "the new total is below this batch's bank-unresolved plus net-paid amount",
+                    "the new total is below this batch's bank-unresolved plus net-paid "
+                    "plus offset amount",
                     {
                         "batch_id": batch_id,
                         "bank_unresolved_cents": outstanding,
                         "net_paid_cents": net_paid,
+                        "offset_cents": offset_total,
                         "minimum_total_cents": minimum,
                     },
                 )
@@ -447,10 +475,13 @@ class DisbursementMixin:
             total = int(chosen.get("total_cents", batch["total_cents"]))
             scope = chosen.get("scope", batch["scope"])
             # Single-batch supply must stay under the batch's net balance after
-            # its bank-unresolved and net-paid amounts; a deduction reduces
-            # the replaceable headroom only.
-            supply = int(total) - self._batch_unresolved(batch["batch_id"]) - self._batch_net_paid(
-                batch["batch_id"]
+            # its bank-unresolved, net-paid and confirmed offset amounts; a
+            # deduction reduces the replaceable headroom only.
+            supply = (
+                int(total)
+                - self._batch_unresolved(batch["batch_id"])
+                - self._batch_net_paid(batch["batch_id"])
+                - self._batch_offset_total(batch["batch_id"])
             )
             supply -= int(deduction.get(batch["batch_id"], 0))
             batches[batch["batch_id"]] = {"supply_cents": supply, "scope": scope}
@@ -1104,21 +1135,24 @@ class DisbursementMixin:
     def _fund_batch_view(self, batch: dict[str, Any]) -> dict[str, Any]:
         net_paid = self._batch_net_paid(batch["batch_id"])
         unresolved = self._batch_unresolved(batch["batch_id"])
+        offset_cents = self._batch_offset_total(batch["batch_id"])
         pending = sum(
             int(row["amount_cents"])
             for row in self.db.list_pending_allocations(batch_id=batch["batch_id"])
         )
         total = int(batch["total_cents"])
-        balance = total - unresolved - net_paid
+        balance = total - unresolved - net_paid - offset_cents
         return {
             "batch_id": batch["batch_id"],
             "total_cents": total,
             "scope": batch["scope"],
+            "offset_enabled": bool(int(batch.get("offset_enabled", 0) or 0)),
             "status": batch["status"],
             "created_at": batch["created_at"],
             "updated_at": batch["updated_at"],
             "bank_unresolved_cents": unresolved,
             "net_paid_cents": net_paid,
+            "offset_cents": offset_cents,
             "balance_cents": balance,
             "pending_reserved_cents": pending,
             "available_after_pending_cents": balance - pending,
@@ -1161,6 +1195,7 @@ class DisbursementMixin:
             "updated_at": request["updated_at"],
             "cancelled_at": request["cancelled_at"],
             "allocations": allocations,
+            "offset_settlement": self._request_offset_block(request["request_id"]),
             "confirmed": {
                 "pending_cents": buckets.get("pending", 0),
                 "bank_unresolved_cents": buckets.get("sent", 0),
@@ -1169,6 +1204,27 @@ class DisbursementMixin:
                 "returned_cents": buckets.get("returned", 0),
                 "net_paid_cents": buckets.get("arrived", 0) - buckets.get("returned", 0),
             },
+        }
+
+    def _request_offset_block(self, request_id: str) -> dict[str, Any] | None:
+        """Finance-side offset summary embedded in a payout request view."""
+        settlements = self.db.list_offset_settlements(request_id=request_id)
+        if not settlements:
+            return None
+        settlement = settlements[0]  # a request can be offset-settled at most once
+        lines = self.db.list_offset_settlement_lines(settlement["offset_id"])
+        return {
+            "offset_id": settlement["offset_id"],
+            "recovery_no": settlement["recovery_no"],
+            "offset_cents": int(settlement["offset_cents"]),
+            "cash_cents": int(settlement["cash_cents"]),
+            "instruction_id": settlement["instruction_id"],
+            "event_seq": int(settlement["event_seq"]),
+            "created_at": settlement["created_at"],
+            "offset_allocations": [
+                {"batch_id": line["batch_id"], "amount_cents": int(line["amount_cents"])}
+                for line in lines
+            ],
         }
 
     def _instruction_view(self, instruction: dict[str, Any]) -> dict[str, Any]:
@@ -1211,6 +1267,11 @@ class DisbursementMixin:
             }
             for entry in view.get("allocations", [])
         ]
+        offset = redacted.get("offset_settlement")
+        if isinstance(offset, dict):
+            # The institution sees that part of its grant offset its own debt
+            # and the totals/progress, but never the finance batch breakdown.
+            offset.pop("offset_allocations", None)
         return redacted
 
     # --------------------------------------------------------------- reads
@@ -1427,6 +1488,10 @@ class DisbursementMixin:
             released += int(bucket.get("rejected", 0)) + int(bucket.get("returned", 0))
         signed_amount = int(signoff["amount"])
         committed = self._signoff_committed(signoff_id)
+        offset_total = sum(
+            int(item["offset_cents"])
+            for item in self.db.list_offset_settlements(signoff_id=signoff_id)
+        )
         return {
             "signoff_id": signoff_id,
             "signer_org": signoff["signer_org"],
@@ -1438,6 +1503,7 @@ class DisbursementMixin:
             "net_paid_cents": paid,
             "returned_cents": returned,
             "released_cents": released,
+            "offset_cents": offset_total,
             "requests": [
                 self._request_view(request) if finance else self._payee_redacted(self._request_view(request))
                 for request in requests
@@ -1481,6 +1547,10 @@ class DisbursementMixin:
             "instructions": [
                 self._instruction_view(instruction)
                 for instruction in self.db.list_bank_instructions()
+            ],
+            "offset_settlements": [
+                self._offset_settlement_view(item, finance=True)
+                for item in self.db.list_offset_settlements()
             ],
             "signoff_progress": self.list_signoff_progress(
                 {"org": actor.get("org"), "role": "admin"}, None
