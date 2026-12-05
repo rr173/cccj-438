@@ -154,6 +154,126 @@ CREATE TABLE IF NOT EXISTS signoffs (
     created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_signoffs_signer ON signoffs(signer_org, created_at DESC);
+
+-- ---------------------------------------------------------------------------
+-- Disbursement: fund batches, accepted payout requests, bank instructions and
+-- simulated bank receipts.  Amounts are always integer cents.  Pending
+-- allocations are replaceable until an instruction is sent; instruction lines
+-- and receipts are append-only archives.
+-- ---------------------------------------------------------------------------
+
+CREATE TABLE IF NOT EXISTS fund_batches (
+    batch_id TEXT PRIMARY KEY,
+    total_cents INTEGER NOT NULL CHECK(total_cents >= 0),
+    scope_json TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'active',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS fund_batch_adjustments (
+    adjustment_id TEXT PRIMARY KEY,
+    batch_id TEXT NOT NULL REFERENCES fund_batches(batch_id),
+    previous_total_cents INTEGER NOT NULL,
+    new_total_cents INTEGER NOT NULL,
+    previous_scope_json TEXT NOT NULL,
+    new_scope_json TEXT NOT NULL,
+    operation_key TEXT,
+    actor_org TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_batch_adjustments_batch
+    ON fund_batch_adjustments(batch_id, created_at);
+
+CREATE TABLE IF NOT EXISTS disbursement_requests (
+    request_id TEXT PRIMARY KEY,
+    signoff_id TEXT NOT NULL REFERENCES signoffs(signoff_id),
+    payee_org TEXT NOT NULL,
+    purpose TEXT NOT NULL,
+    amount_cents INTEGER NOT NULL CHECK(amount_cents > 0),
+    status TEXT NOT NULL, -- pending, sent, completed, cancelled
+    instruction_id TEXT,
+    operation_key TEXT UNIQUE,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    cancelled_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_disbursement_requests_signoff
+    ON disbursement_requests(signoff_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_disbursement_requests_payee
+    ON disbursement_requests(payee_org, created_at);
+CREATE INDEX IF NOT EXISTS idx_disbursement_requests_status
+    ON disbursement_requests(status, created_at);
+
+CREATE TABLE IF NOT EXISTS pending_allocations (
+    allocation_id TEXT PRIMARY KEY,
+    request_id TEXT NOT NULL REFERENCES disbursement_requests(request_id) ON DELETE CASCADE,
+    batch_id TEXT NOT NULL REFERENCES fund_batches(batch_id),
+    amount_cents INTEGER NOT NULL CHECK(amount_cents > 0),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_pending_allocations_request
+    ON pending_allocations(request_id);
+CREATE INDEX IF NOT EXISTS idx_pending_allocations_batch
+    ON pending_allocations(batch_id);
+
+CREATE TABLE IF NOT EXISTS bank_instructions (
+    instruction_id TEXT PRIMARY KEY,
+    status TEXT NOT NULL DEFAULT 'sent', -- sent, completed
+    operation_key TEXT UNIQUE,
+    actor_org TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    sent_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_bank_instructions_created
+    ON bank_instructions(created_at);
+
+CREATE TABLE IF NOT EXISTS bank_instruction_lines (
+    line_id TEXT PRIMARY KEY,
+    instruction_id TEXT NOT NULL REFERENCES bank_instructions(instruction_id),
+    line_no INTEGER NOT NULL,
+    request_id TEXT NOT NULL REFERENCES disbursement_requests(request_id),
+    batch_id TEXT NOT NULL REFERENCES fund_batches(batch_id),
+    amount_cents INTEGER NOT NULL CHECK(amount_cents > 0),
+    status TEXT NOT NULL DEFAULT 'open', -- open, closed
+    created_at TEXT NOT NULL,
+    UNIQUE(instruction_id, line_no)
+);
+CREATE INDEX IF NOT EXISTS idx_instruction_lines_request
+    ON bank_instruction_lines(request_id);
+CREATE INDEX IF NOT EXISTS idx_instruction_lines_batch
+    ON bank_instruction_lines(batch_id);
+CREATE INDEX IF NOT EXISTS idx_instruction_lines_instruction
+    ON bank_instruction_lines(instruction_id, line_no);
+
+CREATE TABLE IF NOT EXISTS bank_receipts (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    receipt_no TEXT NOT NULL UNIQUE,
+    instruction_id TEXT NOT NULL,
+    line_id TEXT NOT NULL,
+    request_id TEXT NOT NULL,
+    batch_id TEXT NOT NULL,
+    receipt_type TEXT NOT NULL, -- arrival, rejection, return
+    amount_cents INTEGER NOT NULL CHECK(amount_cents > 0),
+    referenced_receipt_no TEXT,
+    payload_fingerprint TEXT NOT NULL,
+    result_json TEXT NOT NULL,
+    actor_org TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_bank_receipts_line
+    ON bank_receipts(line_id, seq);
+CREATE INDEX IF NOT EXISTS idx_bank_receipts_instruction
+    ON bank_receipts(instruction_id, seq);
+
+CREATE TABLE IF NOT EXISTS disbursement_operations (
+    operation_key TEXT PRIMARY KEY,
+    operation_kind TEXT NOT NULL,
+    payload_fingerprint TEXT NOT NULL,
+    result_json TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
 """
 
 
@@ -520,6 +640,162 @@ class Storage:
         item = dict(row)
         item["root"] = json.loads(item.pop("root_json"))
         item["evidence"] = json.loads(item.pop("evidence_json"))
+        return item
+
+    # --------------------------------------------------------- disbursement
+    def get_fund_batch(self, batch_id: str) -> dict[str, Any] | None:
+        row = self._one("SELECT * FROM fund_batches WHERE batch_id=?", (batch_id,))
+        if not row:
+            return None
+        item = dict(row)
+        item["scope"] = json.loads(item.pop("scope_json"))
+        return item
+
+    def list_fund_batches(self) -> list[dict[str, Any]]:
+        rows = self._all("SELECT * FROM fund_batches ORDER BY created_at, batch_id")
+        result = []
+        for row in rows:
+            item = dict(row)
+            item["scope"] = json.loads(item.pop("scope_json"))
+            result.append(item)
+        return result
+
+    def list_fund_batch_adjustments(self, batch_id: str | None = None) -> list[dict[str, Any]]:
+        if batch_id:
+            rows = self._all(
+                "SELECT * FROM fund_batch_adjustments WHERE batch_id=? ORDER BY created_at, rowid",
+                (batch_id,),
+            )
+        else:
+            rows = self._all("SELECT * FROM fund_batch_adjustments ORDER BY created_at, rowid")
+        result = []
+        for row in rows:
+            item = dict(row)
+            item["previous_scope"] = json.loads(item.pop("previous_scope_json"))
+            item["new_scope"] = json.loads(item.pop("new_scope_json"))
+            result.append(item)
+        return result
+
+    def get_disbursement_request(self, request_id: str) -> dict[str, Any] | None:
+        row = self._one("SELECT * FROM disbursement_requests WHERE request_id=?", (request_id,))
+        return dict(row) if row else None
+
+    def list_disbursement_requests(self, *, status: str | None = None, payee_org: str | None = None) -> list[dict[str, Any]]:
+        where: list[str] = []
+        params: list[Any] = []
+        if status:
+            where.append("status=?")
+            params.append(status)
+        if payee_org:
+            where.append("payee_org=?")
+            params.append(payee_org)
+        sql = "SELECT * FROM disbursement_requests"
+        if where:
+            sql += " WHERE " + " AND ".join(where)
+        sql += " ORDER BY created_at, rowid"
+        return [dict(r) for r in self._all(sql, tuple(params))]
+
+    def list_pending_allocations(self, *, request_id: str | None = None, batch_id: str | None = None) -> list[dict[str, Any]]:
+        where: list[str] = []
+        params: list[Any] = []
+        if request_id:
+            where.append("request_id=?")
+            params.append(request_id)
+        if batch_id:
+            where.append("batch_id=?")
+            params.append(batch_id)
+        sql = "SELECT * FROM pending_allocations"
+        if where:
+            sql += " WHERE " + " AND ".join(where)
+        sql += " ORDER BY created_at, rowid"
+        return [dict(r) for r in self._all(sql, tuple(params))]
+
+    def get_bank_instruction(self, instruction_id: str) -> dict[str, Any] | None:
+        row = self._one("SELECT * FROM bank_instructions WHERE instruction_id=?", (instruction_id,))
+        if not row:
+            return None
+        item = dict(row)
+        item["lines"] = self.list_instruction_lines(instruction_id)
+        return item
+
+    def list_bank_instructions(self, *, request_id: str | None = None) -> list[dict[str, Any]]:
+        if request_id:
+            rows = self._all(
+                """
+                SELECT DISTINCT i.instruction_id
+                FROM bank_instructions i
+                JOIN bank_instruction_lines l ON l.instruction_id=i.instruction_id
+                WHERE l.request_id=?
+                ORDER BY i.created_at, i.instruction_id
+                """,
+                (request_id,),
+            )
+        else:
+            rows = self._all("SELECT instruction_id FROM bank_instructions ORDER BY created_at, instruction_id")
+        return [self.get_bank_instruction(r["instruction_id"]) for r in rows]
+
+    def list_instruction_lines(self, instruction_id: str) -> list[dict[str, Any]]:
+        return [
+            dict(r)
+            for r in self._all(
+                "SELECT * FROM bank_instruction_lines WHERE instruction_id=? ORDER BY line_no",
+                (instruction_id,),
+            )
+        ]
+
+    def get_instruction_line(self, line_id: str) -> dict[str, Any] | None:
+        row = self._one("SELECT * FROM bank_instruction_lines WHERE line_id=?", (line_id,))
+        return dict(row) if row else None
+
+    def list_all_instruction_lines(self, batch_id: str | None = None) -> list[dict[str, Any]]:
+        if batch_id:
+            rows = self._all(
+                "SELECT * FROM bank_instruction_lines WHERE batch_id=? ORDER BY instruction_id, line_no",
+                (batch_id,),
+            )
+        else:
+            rows = self._all("SELECT * FROM bank_instruction_lines ORDER BY instruction_id, line_no")
+        return [dict(r) for r in rows]
+
+    def list_bank_receipts(
+        self, *, instruction_id: str | None = None, request_id: str | None = None, line_id: str | None = None
+    ) -> list[dict[str, Any]]:
+        where: list[str] = []
+        params: list[Any] = []
+        if instruction_id:
+            where.append("instruction_id=?")
+            params.append(instruction_id)
+        if request_id:
+            where.append("request_id=?")
+            params.append(request_id)
+        if line_id:
+            where.append("line_id=?")
+            params.append(line_id)
+        sql = "SELECT * FROM bank_receipts"
+        if where:
+            sql += " WHERE " + " AND ".join(where)
+        sql += " ORDER BY seq"
+        result = []
+        for row in self._all(sql, tuple(params)):
+            item = dict(row)
+            item["result"] = json.loads(item.pop("result_json"))
+            result.append(item)
+        return result
+
+    def get_bank_receipt(self, receipt_no: str) -> dict[str, Any] | None:
+        row = self._one("SELECT * FROM bank_receipts WHERE receipt_no=?", (receipt_no,))
+        if not row:
+            return None
+        item = dict(row)
+        item["result"] = json.loads(item.pop("result_json"))
+        return item
+
+    def get_operation(self, key: str) -> dict[str, Any] | None:
+        row = self._one("SELECT * FROM disbursement_operations WHERE operation_key=?", (key,))
+        if not row:
+            return None
+        item = dict(row)
+        item["result"] = json.loads(item.pop("result_json"))
         return item
 
     def list_signoffs(self, signer_org: str | None = None) -> list[dict[str, Any]]:

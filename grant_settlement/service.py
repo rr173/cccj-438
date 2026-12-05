@@ -8,7 +8,9 @@ import sqlite3
 from typing import Any
 
 from .audit import sanitize_trace
+from .disbursement import DisbursementMixin
 from .engine import Engine, ResolutionError
+from .errors import ServiceError
 from .expressions import (
     assign_unique_ref_ids,
     canonicalize_expression,
@@ -18,22 +20,7 @@ from .expressions import (
 from .storage import Storage, new_id, utc_now
 
 
-class ServiceError(Exception):
-    def __init__(
-        self,
-        status: int,
-        code: str,
-        message: str,
-        details: dict[str, Any] | None = None,
-    ):
-        super().__init__(message)
-        self.status = status
-        self.code = code
-        self.message = message
-        self.details = details or {}
-
-
-class Service:
+class Service(DisbursementMixin):
     def __init__(self, db_path: str = ":memory:"):
         self.db = Storage(db_path)
         self.engine = Engine(self.db)

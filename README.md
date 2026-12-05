@@ -478,3 +478,162 @@ grant_settlement/
 Ran 10 tests in ~2s
 OK
 ```
+
+## 8. 拨付服务（专项资金 → 签核补助实拨）
+
+在原有签核记录上增加拨付工作流。金额一律为**整数分**（`amount_cents` / `total_cents`）。
+联盟财务以 `X-Actor-Role: admin` 办理全部写操作；普通机构只能读取本机构作为收款方的申请进度。
+
+### 8.1 资金批次
+
+财务登记批次，给出总额和允许拨付的「机构、用途」组合：
+
+```text
+POST /api/fund-batches
+GET  /api/fund-batches            # 仅财务
+GET  /api/fund-batches/{id}       # 仅财务
+PUT  /api/fund-batches/{id}       # 调整总额/用途范围，仅财务
+```
+
+```json
+{
+  "batch_id": "fb_q4_alliance",
+  "total_cents": 500000,
+  "scope": [
+    {"org_id": "gamma", "purpose": "q4-settle"},
+    {"org_id": "beta", "purpose": "q4-match"}
+  ],
+  "idempotency_key": "batch-q4-2026"
+}
+```
+
+批次视图含：
+
+- `bank_unresolved_cents`：已送银行、尚无明确回执的金额；
+- `net_paid_cents`：到账金额减去已核实退回金额；
+- `balance_cents = total_cents - bank_unresolved_cents - net_paid_cents`；
+- `pending_reserved_cents` 与 `available_after_pending_cents`。
+
+调整规则：若新总额低于 `bank_unresolved_cents + net_paid_cents`，返回
+`409 BATCH_TOTAL_BELOW_COMMITMENTS`；若把新总额/用途范围代入后，**任一待送申请**
+（包括当前由其他批次出资的）不再能与其他待送申请同时付足，返回
+`409 ADJUSTMENT_BREAKS_PENDING_REQUESTS`。成功调整会整体重解待送分配的批次归属。
+已送明细固定在其原批次，不因后续用途变化而移动；只有仍可重排的待送部分受影响。
+
+### 8.2 受理拨款申请
+
+```text
+POST /api/disbursements            # 或 /api/payouts
+POST /api/disbursements/{id}/cancel
+POST /api/disbursements/{id}/arrange
+GET  /api/disbursements?status=    # 财务看全部；机构只看本机构收款
+GET  /api/disbursements/{id}
+```
+
+```json
+{
+  "signoff_id": "so_...",
+  "purpose": "q4-settle",
+  "amount_cents": 100000,
+  "idempotency_key": "payout-001"
+}
+```
+
+- 收款机构自动取签核机构（`signoff.signer_org`），金额必须为正整数分；
+- 同一签核单可分次申请，**待送 + 银行未决 + 实付净额**合计不得超过签核金额，
+  超出返回 `409 SIGNOFF_EXCEEDED`；
+- 单笔申请可拆用多批资金（`allocations` 列出每个批次及其金额）；
+- 受理前将**整个待送集合**作为最大流问题同时求解：不仅看新申请还剩多少额度，
+  还要保证所有待送申请在各自用途范围内都能同时付足；不可行时拒绝并返回
+  `PURPOSE_CAPACITY_SHORTAGE` / `TOTAL_SUPPLY_EXCEEDED` / `PURPOSE_OR_BATCH_UNAVAILABLE`；
+- `cancel` 仅针对 `pending`；撤销释放签核额度与批次额度；
+- `arrange` 在送付前显式换用合格批次，金额必须与申请金额完全相等，且换用后
+  其余待送申请仍须可付足，否则返回 `409 ALLOCATION_REJECTED`。
+
+### 8.3 银行指令
+
+```text
+POST /api/bank-instructions
+GET  /api/bank-instructions?request_id=
+GET  /api/bank-instructions/{id}
+```
+
+```json
+{"request_ids": ["dreq_...", "dreq_..."], "idempotency_key": "send-001"}
+```
+
+指令逐行固定「申请 → 批次 → 金额」（`lines`）；送付后明细不可再变。选择部分申请
+送付时同样会验证**剩余待送申请**仍可全部付足，否则
+`409 REMAINING_PENDING_UNFUNDABLE`。旧指令和回执永久留档。
+
+### 8.4 模拟银行回执
+
+```text
+POST /api/bank-instructions/{id}/receipts
+GET  /api/bank-receipts?instruction_id=&request_id=
+```
+
+收款/拒付：
+
+```json
+{"receipt_no": "bank-arr-001", "line_id": "bil_...", "receipt_type": "arrival", "amount_cents": 60000}
+```
+
+- 银行可对一行分次报到账（`arrival`）或拒付（`rejection`）；每次金额不得超过该行
+  尚未确认的部分（返回 `409 RECEIPT_EXCEEDS_UNCONFIRMED`）；
+- 退回已到账金额需引用原到账回执：`receipt_type="return"`、
+  `referenced_receipt_no="bank-arr-001"`；累计退回不得超过该回执未退部分
+  （`409 RETURN_EXCEEDS_ARRIVAL`）；
+- 拒付和退回同时释放**原资金批次**与**原签核单**的对应额度，可用于新申请；
+- 没有明确回执的金额始终占用原批次，不能用其他批次替换；
+- 回执号即幂等键：同号同内容重送返回原结果（`replayed: true`），同号改内容返回
+  `409 IDEMPOTENCY_CONFLICT`。受理、调整、送付等写操作的 `idempotency_key` 同理。
+
+### 8.5 查询
+
+```text
+GET /api/payouts/signoffs               # 本机构（或财务指定 signer_org）的签核拨付进度
+GET /api/payouts/signoffs/{signoff_id}  # 单张签核单：签核额、已占用、剩余可申请、
+                                        # 待送、银行未决、实付净额、退回、各申请明细
+GET /api/signoffs/{id}/disbursement      # 同一进度视图
+GET /api/disbursement/overview           # 财务总览：批次、待送、指令、签核进度
+```
+
+`remaining_applyable_cents = signed_amount_cents - committed_cents`；其中
+`committed = 每张未撤销申请金额 - 已拒付 - 已退回`。
+
+### 8.6 权限
+
+- 所有拨付写操作：`role=admin`（联盟财务）；否则 `403 FINANCE_ADMIN_REQUIRED`；
+- 资金批次、资金明细、其他机构的申请与指令：仅财务可读；
+- 签核机构（及其审计人）可读自己的申请进度、指令和回执；其他机构读取返回 `403`；
+- 机构视图会隐去内部批次编号和银行指令行内部标识，只保留金额、状态和进度；
+- 原签核金额和审计证据仍通过 `GET /api/signoffs/{id}` 与 `.../audit` 按原有方式读取。
+
+### 8.7 并发与持久化
+
+受理、撤销、换批、调整、送付、记回执都在同一 `Storage.lock` + `BEGIN IMMEDIATE`
+写事务内完成，因此并发结果等价于某个完整先后顺序；重启后未决指令与回执仍可继续处理。
+新增表：`fund_batches`、`fund_batch_adjustments`、`disbursement_requests`、
+`pending_allocations`、`bank_instructions`、`bank_instruction_lines`、
+`bank_receipts`、`disbursement_operations`（幂等结果存档）。
+
+### 8.8 复跑示例
+
+```bash
+# 在全新库上直接跑完整拨付剧本
+python3 -m grant_settlement.disbursement_demo --db /tmp/grant-disbursement.db
+
+# 或用 --seed 启动 HTTP 服务后，对着服务复跑
+python3 app.py --seed --port 8000 --db /tmp/disb-http.db &
+python3 -m grant_settlement.disbursement_demo --check-url http://127.0.0.1:8000
+
+# 新增测试
+python3 -m unittest grant_settlement.tests.test_disbursement -v
+
+# 全部测试
+./scripts/run_tests.sh
+```
+
+剧本覆盖：跨批次拆分、签核额度上限、到账/拒付/退回、撤回释放额度、撤销申请、
+回执幂等与冲突、机构视角脱敏以及财务专属读取。

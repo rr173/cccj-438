@@ -139,6 +139,26 @@ class GrantHTTPHandler(BaseHTTPRequestHandler):
                             "GET /api/signoffs",
                             "GET /api/signoffs/{id}",
                             "GET /api/signoffs/{id}/audit",
+                            "GET /api/signoffs/{id}/disbursement",
+                            "POST /api/fund-batches",
+                            "GET /api/fund-batches",
+                            "GET /api/fund-batches/{id}",
+                            "PUT /api/fund-batches/{id}",
+                            "POST /api/disbursements",
+                            "GET /api/disbursements",
+                            "GET /api/disbursements/{id}",
+                            "POST /api/disbursements/{id}/cancel",
+                            "POST /api/disbursements/{id}/arrange",
+                            "GET /api/payouts",
+                            "GET /api/payouts/{id}",
+                            "GET /api/payouts/signoffs",
+                            "GET /api/payouts/signoffs/{signoff_id}",
+                            "POST /api/bank-instructions",
+                            "GET /api/bank-instructions",
+                            "GET /api/bank-instructions/{id}",
+                            "POST /api/bank-instructions/{id}/receipts",
+                            "GET /api/bank-receipts",
+                            "GET /api/disbursement/overview",
                         ],
                         "actor_headers": ["X-Actor-Org", "X-Actor-Role"],
                     },
@@ -200,8 +220,63 @@ class GrantHTTPHandler(BaseHTTPRequestHandler):
                     signoff_id = tail[: -len("/audit")]
                     self._send_json(200, svc.get_signoff_audit(signoff_id, actor))
                     return
+                if tail.endswith("/disbursement"):
+                    signoff_id = tail[: -len("/disbursement")]
+                    self._send_json(200, svc.signoff_disbursement_summary(signoff_id, actor))
+                    return
                 signoff_id = tail
                 self._send_json(200, svc.get_signoff(signoff_id, actor))
+                return
+
+            # --------------------------------------------------- disbursement
+            if path == "/api/fund-batches":
+                self._send_json(200, svc.list_fund_batches(actor))
+                return
+
+            if path.startswith("/api/fund-batches/"):
+                batch_id = path.split("/")[-1]
+                self._send_json(200, svc.get_fund_batch(batch_id, actor))
+                return
+
+            if path in ("/api/disbursements", "/api/payouts"):
+                self._send_json(200, svc.list_payouts(actor, status=query.get("status")))
+                return
+
+            if path.startswith("/api/payouts/signoffs/") or path == "/api/payouts/signoffs":
+                if path == "/api/payouts/signoffs":
+                    self._send_json(200, svc.list_signoff_progress(actor, query.get("signer_org")))
+                    return
+                signoff_id = path[len("/api/payouts/signoffs/") :]
+                self._send_json(200, svc.signoff_disbursement_summary(signoff_id, actor))
+                return
+
+            if path.startswith("/api/payouts/"):
+                request_id = path[len("/api/payouts/") :]
+                self._send_json(200, svc.get_payout(request_id, actor))
+                return
+
+            if path.startswith("/api/disbursements/") and not path.endswith(
+                ("/cancel", "/arrange", "/receipts")
+            ):
+                request_id = path[len("/api/disbursements/") :]
+                self._send_json(200, svc.get_payout(request_id, actor))
+                return
+
+            if path == "/api/bank-instructions":
+                self._send_json(200, svc.list_instructions(actor, request_id=query.get("request_id")))
+                return
+
+            if path.startswith("/api/bank-instructions/"):
+                instruction_id = path[len("/api/bank-instructions/") :]
+                self._send_json(200, svc.get_instruction(instruction_id, actor))
+                return
+
+            if path == "/api/bank-receipts":
+                self._send_json(200, svc.list_receipts(actor, query))
+                return
+
+            if path == "/api/disbursement/overview":
+                self._send_json(200, svc.disbursement_overview(actor))
                 return
 
             self._send_json(404, {"error": {"code": "NOT_FOUND", "message": f"unknown path {path}"}})
@@ -258,6 +333,34 @@ class GrantHTTPHandler(BaseHTTPRequestHandler):
                     self._send_json(201, self._signoff_response(record, actor))
                 return
 
+            # --------------------------------------------------- disbursement
+            if path == "/api/fund-batches":
+                self._send_json(201, svc.create_fund_batch(body, actor))
+                return
+
+            if path in ("/api/disbursements", "/api/payouts"):
+                self._send_json(201, svc.create_disbursement_request(body, actor))
+                return
+
+            if path == "/api/bank-instructions":
+                self._send_json(201, svc.create_bank_instruction(body, actor))
+                return
+
+            if path.startswith("/api/disbursements/") and path.endswith("/cancel"):
+                request_id = path[len("/api/disbursements/") : -len("/cancel")]
+                self._send_json(200, svc.cancel_disbursement_request(request_id, body, actor))
+                return
+
+            if path.startswith("/api/disbursements/") and path.endswith("/arrange"):
+                request_id = path[len("/api/disbursements/") : -len("/arrange")]
+                self._send_json(200, svc.arrange_disbursement_request(request_id, body, actor))
+                return
+
+            if path.startswith("/api/bank-instructions/") and path.endswith("/receipts"):
+                instruction_id = path[len("/api/bank-instructions/") : -len("/receipts")]
+                self._send_json(201, svc.record_bank_receipt(instruction_id, body, actor))
+                return
+
             self._send_json(404, {"error": {"code": "NOT_FOUND", "message": f"unknown path {path}"}})
         except ServiceError as exc:
             self._send_error(exc)
@@ -279,6 +382,10 @@ class GrantHTTPHandler(BaseHTTPRequestHandler):
             if path in ("/api/sharing", "/api/source-permissions"):
                 response = self.service.update_sharing(body, actor)
                 self._send_json(200, response)
+                return
+            if path.startswith("/api/fund-batches/"):
+                batch_id = path[len("/api/fund-batches/") :]
+                self._send_json(200, self.service.adjust_fund_batch(dict(body, batch_id=batch_id), actor))
                 return
             self._send_json(404, {"error": {"code": "NOT_FOUND", "message": f"unknown path {path}"}})
         except ServiceError as exc:
