@@ -159,6 +159,15 @@ class GrantHTTPHandler(BaseHTTPRequestHandler):
                             "POST /api/bank-instructions/{id}/receipts",
                             "GET /api/bank-receipts",
                             "GET /api/disbursement/overview",
+                            "POST /api/expenditure-tickets",
+                            "GET /api/expenditure-tickets",
+                            "GET /api/expenditure-tickets/{ticket_no}",
+                            "POST /api/reconciliations",
+                            "GET /api/reconciliations",
+                            "GET /api/reconciliations/{id}",
+                            "POST /api/reconciliations/{id}/confirm",
+                            "GET /api/reconciliations/{id}/reductions",
+                            "GET /api/reconciliation/overview",
                         ],
                         "actor_headers": ["X-Actor-Org", "X-Actor-Role"],
                     },
@@ -279,6 +288,38 @@ class GrantHTTPHandler(BaseHTTPRequestHandler):
                 self._send_json(200, svc.disbursement_overview(actor))
                 return
 
+            # ------------------------------------------------ reconciliation
+            if path == "/api/expenditure-tickets":
+                self._send_json(200, svc.list_expenditure_tickets(actor))
+                return
+
+            if path.startswith("/api/expenditure-tickets/"):
+                ticket_no = path[len("/api/expenditure-tickets/") :]
+                self._send_json(200, svc.get_expenditure_ticket(ticket_no, actor))
+                return
+
+            if path == "/api/reconciliations":
+                self._send_json(
+                    200,
+                    svc.list_reconciliations(
+                        actor, status=query.get("status"), signoff_id=query.get("signoff_id")
+                    ),
+                )
+                return
+
+            if path == "/api/reconciliation/overview":
+                self._send_json(200, svc.reconciliation_overview(actor))
+                return
+
+            if path.startswith("/api/reconciliations/"):
+                tail = path[len("/api/reconciliations/") :]
+                if tail.endswith("/reductions"):
+                    reconciliation_id = tail[: -len("/reductions")]
+                    self._send_json(200, svc.get_reconciliation_reductions(reconciliation_id, actor))
+                    return
+                self._send_json(200, svc.get_reconciliation(tail, actor))
+                return
+
             self._send_json(404, {"error": {"code": "NOT_FOUND", "message": f"unknown path {path}"}})
         except ServiceError as exc:
             self._send_error(exc)
@@ -359,6 +400,20 @@ class GrantHTTPHandler(BaseHTTPRequestHandler):
             if path.startswith("/api/bank-instructions/") and path.endswith("/receipts"):
                 instruction_id = path[len("/api/bank-instructions/") : -len("/receipts")]
                 self._send_json(201, svc.record_bank_receipt(instruction_id, body, actor))
+                return
+
+            # ------------------------------------------------ reconciliation
+            if path == "/api/expenditure-tickets":
+                self._send_json(201, svc.register_expenditure_ticket(body, actor))
+                return
+
+            if path == "/api/reconciliations":
+                self._send_json(201, svc.create_reconciliation(body, actor))
+                return
+
+            if path.startswith("/api/reconciliations/") and path.endswith("/confirm"):
+                reconciliation_id = path[len("/api/reconciliations/") : -len("/confirm")]
+                self._send_json(200, svc.confirm_reconciliation(reconciliation_id, body, actor))
                 return
 
             self._send_json(404, {"error": {"code": "NOT_FOUND", "message": f"unknown path {path}"}})

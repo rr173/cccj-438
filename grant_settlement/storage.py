@@ -274,6 +274,123 @@ CREATE TABLE IF NOT EXISTS disbursement_operations (
     result_json TEXT NOT NULL,
     created_at TEXT NOT NULL
 );
+
+-- ---------------------------------------------------------------------------
+-- Expenditure reconciliation: finance-verified invoices ("tickets") and
+-- already-arrived bank receipts are reconciled against a frozen sign-off.
+-- The confirmation amounts on a reconciliation document stay immutable;
+-- ``valid_cents`` on each line tracks what still counts after a ticket
+-- correction or a bank return, and every reduction is recorded with its
+-- cause and the exact lines reduced on both sides.
+-- ---------------------------------------------------------------------------
+
+CREATE TABLE IF NOT EXISTS expenditure_tickets (
+    ticket_no TEXT PRIMARY KEY,
+    org_id TEXT NOT NULL REFERENCES orgs(org_id),
+    amount_cents INTEGER NOT NULL CHECK(amount_cents >= 0),
+    registered_amount_cents INTEGER NOT NULL CHECK(registered_amount_cents >= 0),
+    status TEXT NOT NULL DEFAULT 'active', -- active, void (amount 0)
+    operation_key TEXT,
+    actor_org TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_expenditure_tickets_org
+    ON expenditure_tickets(org_id, created_at);
+
+CREATE TABLE IF NOT EXISTS expenditure_ticket_corrections (
+    correction_id TEXT PRIMARY KEY,
+    ticket_no TEXT NOT NULL REFERENCES expenditure_tickets(ticket_no),
+    previous_amount_cents INTEGER NOT NULL,
+    new_amount_cents INTEGER NOT NULL,
+    operation_key TEXT,
+    actor_org TEXT NOT NULL,
+    event_seq INTEGER NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_ticket_corrections_ticket
+    ON expenditure_ticket_corrections(ticket_no, event_seq);
+
+CREATE TABLE IF NOT EXISTS expenditure_reconciliations (
+    reconciliation_id TEXT PRIMARY KEY,
+    org_id TEXT NOT NULL REFERENCES orgs(org_id),
+    signoff_id TEXT NOT NULL REFERENCES signoffs(signoff_id),
+    status TEXT NOT NULL CHECK(status IN ('pending', 'confirmed')),
+    total_cents INTEGER NOT NULL CHECK(total_cents > 0),
+    ticket_total_cents INTEGER NOT NULL,
+    receipt_total_cents INTEGER NOT NULL,
+    operation_key TEXT,
+    actor_org TEXT NOT NULL,
+    confirm_event_seq INTEGER,
+    created_at TEXT NOT NULL,
+    confirmed_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_reconciliations_org
+    ON expenditure_reconciliations(org_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_reconciliations_signoff
+    ON expenditure_reconciliations(signoff_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_reconciliations_status
+    ON expenditure_reconciliations(status, confirm_event_seq);
+
+CREATE TABLE IF NOT EXISTS expenditure_reconciliation_lines (
+    line_id TEXT PRIMARY KEY,
+    reconciliation_id TEXT NOT NULL REFERENCES expenditure_reconciliations(reconciliation_id) ON DELETE CASCADE,
+    detail_side TEXT NOT NULL CHECK(detail_side IN ('ticket', 'receipt')),
+    line_no INTEGER NOT NULL,
+    reference_no TEXT NOT NULL,
+    amount_cents INTEGER NOT NULL CHECK(amount_cents > 0),
+    valid_cents INTEGER NOT NULL CHECK(valid_cents >= 0),
+    created_at TEXT NOT NULL,
+    UNIQUE(reconciliation_id, detail_side, line_no),
+    UNIQUE(reconciliation_id, detail_side, reference_no)
+);
+CREATE INDEX IF NOT EXISTS idx_reconciliation_lines_ref
+    ON expenditure_reconciliation_lines(detail_side, reference_no);
+CREATE INDEX IF NOT EXISTS idx_reconciliation_lines_doc
+    ON expenditure_reconciliation_lines(reconciliation_id, detail_side, line_no);
+
+CREATE TABLE IF NOT EXISTS expenditure_reductions (
+    reduction_id TEXT PRIMARY KEY,
+    group_id TEXT NOT NULL,
+    cause_kind TEXT NOT NULL CHECK(cause_kind IN ('ticket_correction', 'bank_return')),
+    cause_ref TEXT NOT NULL,
+    cause_event_seq INTEGER NOT NULL,
+    cause_json TEXT NOT NULL,
+    quota_side TEXT NOT NULL CHECK(quota_side IN ('ticket', 'receipt')),
+    quota_ref TEXT NOT NULL,
+    reconciliation_id TEXT NOT NULL REFERENCES expenditure_reconciliations(reconciliation_id),
+    amount_cents INTEGER NOT NULL CHECK(amount_cents > 0),
+    event_seq INTEGER NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_reductions_quota
+    ON expenditure_reductions(quota_side, quota_ref, event_seq);
+CREATE INDEX IF NOT EXISTS idx_reductions_doc
+    ON expenditure_reductions(reconciliation_id, event_seq);
+CREATE INDEX IF NOT EXISTS idx_reductions_cause
+    ON expenditure_reductions(cause_kind, cause_ref);
+
+CREATE TABLE IF NOT EXISTS expenditure_reduction_lines (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    reduction_id TEXT NOT NULL REFERENCES expenditure_reductions(reduction_id) ON DELETE CASCADE,
+    line_id TEXT NOT NULL,
+    detail_side TEXT NOT NULL,
+    role TEXT NOT NULL CHECK(role IN ('quota', 'release')),
+    line_no INTEGER NOT NULL,
+    reference_no TEXT NOT NULL,
+    amount_cents INTEGER NOT NULL CHECK(amount_cents > 0),
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_reduction_lines_reduction
+    ON expenditure_reduction_lines(reduction_id, id);
+
+CREATE TABLE IF NOT EXISTS reconciliation_events (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    event_type TEXT NOT NULL,
+    actor_org TEXT,
+    payload_json TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
 """
 
 
@@ -813,3 +930,147 @@ class Storage:
             item.pop("evidence_json", None)
             result.append(item)
         return result
+
+    # --------------------------------------------------------- reconciliation
+    def next_reconciliation_event(
+        self, conn: sqlite3.Connection, event_type: str, actor_org: str | None, payload: dict[str, Any], now: str
+    ) -> int:
+        """Append one reconciliation-history event; its id is the global order."""
+        cur = conn.execute(
+            """
+            INSERT INTO reconciliation_events(event_type, actor_org, payload_json, created_at)
+            VALUES(?,?,?,?)
+            """,
+            (
+                event_type,
+                actor_org,
+                json.dumps(payload, ensure_ascii=False, sort_keys=True),
+                now,
+            ),
+        )
+        return int(cur.lastrowid)
+
+    def list_reconciliation_events(self) -> list[dict[str, Any]]:
+        rows = self._all("SELECT * FROM reconciliation_events ORDER BY seq")
+        result = []
+        for row in rows:
+            item = dict(row)
+            item["payload"] = json.loads(item.pop("payload_json"))
+            result.append(item)
+        return result
+
+    def peek_reconciliation_event_seq(self) -> int:
+        row = self._one("SELECT COALESCE(MAX(seq), 0) AS seq FROM reconciliation_events")
+        return int(row["seq"]) if row else 0
+
+    def get_expenditure_ticket(self, ticket_no: str) -> dict[str, Any] | None:
+        row = self._one("SELECT * FROM expenditure_tickets WHERE ticket_no=?", (ticket_no,))
+        return dict(row) if row else None
+
+    def list_expenditure_tickets(self, org_id: str | None = None) -> list[dict[str, Any]]:
+        if org_id:
+            rows = self._all(
+                "SELECT * FROM expenditure_tickets WHERE org_id=? ORDER BY created_at, rowid",
+                (org_id,),
+            )
+        else:
+            rows = self._all("SELECT * FROM expenditure_tickets ORDER BY created_at, rowid")
+        return [dict(r) for r in rows]
+
+    def list_expenditure_ticket_corrections(self, ticket_no: str | None = None) -> list[dict[str, Any]]:
+        if ticket_no:
+            rows = self._all(
+                "SELECT * FROM expenditure_ticket_corrections WHERE ticket_no=? ORDER BY event_seq, rowid",
+                (ticket_no,),
+            )
+        else:
+            rows = self._all(
+                "SELECT * FROM expenditure_ticket_corrections ORDER BY event_seq, rowid"
+            )
+        return [dict(r) for r in rows]
+
+    def get_expenditure_reconciliation(self, reconciliation_id: str) -> dict[str, Any] | None:
+        row = self._one(
+            "SELECT * FROM expenditure_reconciliations WHERE reconciliation_id=?",
+            (reconciliation_id,),
+        )
+        return dict(row) if row else None
+
+    def list_expenditure_reconciliations(
+        self, *, org_id: str | None = None, status: str | None = None, signoff_id: str | None = None
+    ) -> list[dict[str, Any]]:
+        where: list[str] = []
+        params: list[Any] = []
+        if org_id:
+            where.append("org_id=?")
+            params.append(org_id)
+        if status:
+            where.append("status=?")
+            params.append(status)
+        if signoff_id:
+            where.append("signoff_id=?")
+            params.append(signoff_id)
+        sql = "SELECT * FROM expenditure_reconciliations"
+        if where:
+            sql += " WHERE " + " AND ".join(where)
+        sql += " ORDER BY created_at, rowid"
+        return [dict(r) for r in self._all(sql, tuple(params))]
+
+    def list_expenditure_reconciliation_lines(
+        self,
+        *,
+        reconciliation_id: str | None = None,
+        detail_side: str | None = None,
+        reference_no: str | None = None,
+    ) -> list[dict[str, Any]]:
+        where: list[str] = []
+        params: list[Any] = []
+        if reconciliation_id:
+            where.append("reconciliation_id=?")
+            params.append(reconciliation_id)
+        if detail_side:
+            where.append("detail_side=?")
+            params.append(detail_side)
+        if reference_no:
+            where.append("reference_no=?")
+            params.append(reference_no)
+        sql = "SELECT * FROM expenditure_reconciliation_lines"
+        if where:
+            sql += " WHERE " + " AND ".join(where)
+        sql += " ORDER BY reconciliation_id, detail_side, line_no"
+        return [dict(r) for r in self._all(sql, tuple(params))]
+
+    def list_expenditure_reductions(
+        self, *, reconciliation_id: str | None = None
+    ) -> list[dict[str, Any]]:
+        if reconciliation_id:
+            rows = self._all(
+                "SELECT * FROM expenditure_reductions WHERE reconciliation_id=? ORDER BY event_seq, rowid",
+                (reconciliation_id,),
+            )
+        else:
+            rows = self._all("SELECT * FROM expenditure_reductions ORDER BY event_seq, rowid")
+        result = []
+        for row in rows:
+            item = dict(row)
+            item["cause"] = json.loads(item.pop("cause_json"))
+            result.append(item)
+        return result
+
+    def list_expenditure_reduction_lines(self, reduction_id: str | None = None) -> list[dict[str, Any]]:
+        if reduction_id:
+            rows = self._all(
+                "SELECT * FROM expenditure_reduction_lines WHERE reduction_id=? ORDER BY id",
+                (reduction_id,),
+            )
+        else:
+            rows = self._all("SELECT * FROM expenditure_reduction_lines ORDER BY id")
+        return [dict(r) for r in rows]
+
+    def get_reconciliation_operation(self, key: str) -> dict[str, Any] | None:
+        row = self._one("SELECT * FROM disbursement_operations WHERE operation_key=?", (key,))
+        if not row:
+            return None
+        item = dict(row)
+        item["result"] = json.loads(item.pop("result_json"))
+        return item

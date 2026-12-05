@@ -1020,12 +1020,39 @@ class DisbursementMixin:
             self._refresh_instruction_state(conn, instruction_id)
             # Freed money (rejection/return) is re-solved into pending requests.
             self._rearrange_pending(conn, now)
+            # A verified return shrinks the arrived receipt's reconcilable ceiling.
+            # The return row and its reconciliation reductions share one
+            # transaction and one history sequence, so they take effect together.
+            reductions: list[dict[str, Any]] = []
+            reduction_seq: int | None = None
+            if receipt_type == "return":
+                reduction_seq = self.db.next_reconciliation_event(
+                    conn,
+                    "bank_return",
+                    actor["org"],
+                    {
+                        "receipt_no": receipt_no,
+                        "referenced_receipt_no": referenced_receipt_no,
+                        "amount_cents": amount,
+                    },
+                    now,
+                )
+                reductions = self.reduce_for_bank_return(
+                    conn, referenced_receipt_no, reduction_seq, now
+                )
             result = {
                 "receipt": self._receipt_view(self.db.get_bank_receipt(receipt_no)),
                 "request": self._request_view(self.db.get_disbursement_request(line["request_id"])),
                 "instruction": self._instruction_view(self.db.get_bank_instruction(instruction_id)),
                 "replayed": False,
             }
+            if receipt_type == "return":
+                result["reconciliation"] = {
+                    "event_seq": reduction_seq,
+                    "referenced_receipt_no": referenced_receipt_no,
+                    "reductions": reductions,
+                    "released_cents": sum(item["released_cents"] for item in reductions),
+                }
             conn.execute(
                 "UPDATE bank_receipts SET result_json=? WHERE receipt_no=?",
                 (json.dumps(result, ensure_ascii=False, sort_keys=True), receipt_no),

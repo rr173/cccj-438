@@ -637,3 +637,143 @@ python3 -m unittest grant_settlement.tests.test_disbursement -v
 
 剧本覆盖：跨批次拆分、签核额度上限、到账/拒付/退回、撤回释放额度、撤销申请、
 回执幂等与冲突、机构视角脱敏以及财务专属读取。
+
+## 9. 支出核销（票据 ↔ 到账回执）
+
+公益联盟给机构拨款后，机构用**已到账的补助**和**财务核验过的支出票据**申请核销，
+证明这笔钱实际用于项目。金额一律为**整数分**。
+
+### 9.1 票据登记与更正
+
+财务按唯一票号登记票据，给出所属机构和可核销金额；同一票号再次提交即按原票号更正
+金额，`0` 表示作废：
+
+```text
+POST /api/expenditure-tickets      # 仅财务（role=admin）
+GET  /api/expenditure-tickets      # 财务看全部；机构只看本机构
+GET  /api/expenditure-tickets/{ticket_no}
+```
+
+```json
+{
+  "ticket_no": "T-A-2026Q4",
+  "org_id": "gamma",
+  "amount_cents": 800,
+  "idempotency_key": "ticket-a-1"
+}
+```
+
+票据视图含 `amount_cents`（当前可核销额）、`registered_amount_cents`（最初登记额）、
+`valid_cents`（当前仍有效的核销总额）、`remaining_cents` 和完整 `corrections` 更正日志。
+登记时给 `idempotency_key` 会存档结果；同号改内容返回 `409 IDEMPOTENCY_CONFLICT`，
+同号同内容原样重送返回当时结果（`replayed: true`）。
+
+### 9.2 核销申请
+
+机构指定一张**本机构**的签核单，并分别列出要用哪些票据、哪些该签核单的到账回执，
+以及各占多少：
+
+```text
+POST /api/reconciliations          # 签核机构（member/auditor/owner）发起
+GET  /api/reconciliations?status=&signoff_id=
+GET  /api/reconciliations/{id}
+POST /api/reconciliations/{id}/confirm   # 仅财务
+GET  /api/reconciliations/{id}/reductions
+GET  /api/reconciliation/overview        # 仅财务
+```
+
+```json
+{
+  "signoff_id": "so_...",
+  "tickets":  [{"line_no": 1, "ticket_no": "T-A-2026Q4", "amount_cents": 400}],
+  "receipts": [{"line_no": 1, "receipt_no": "arr-...", "amount_cents": 400}],
+  "idempotency_key": "apply-1"
+}
+```
+
+- 两份明细各至少一行；每行金额为正；同一票号或回执号在一份明细中只列一次
+  （`409 RECONCILIATION_LINE_DUPLICATE`）；
+- 两份明细合计必须相等（`409 RECONCILIATION_TOTAL_MISMATCH`）；
+- 申请时只做结构与本机构归属校验：票据须属本机构（`403 TICKET_ORG_MISMATCH`），
+  回执须为本机构到账的 `arrival` 回执（`403/409 RECEIPT_ORG_MISMATCH`/`RECEIPT_NOT_ARRIVAL`），
+  并拒绝已无剩余额度的票据/回执（`409 TICKET_EXHAUSTED`/`RECEIPT_EXHAUSTED`）；
+- 行号与顺序保留在核销单上；
+- 申请提交后为 `pending`，**待审不占额度**（`valid_total_cents = 0`）。
+
+财务对**整单**确认：同一张票在机构所有签核单下仍有效的核销总额不得超过该票当前可核销
+金额；同一份到账回执的有效核销总额不得超过「到账金额 − 引用该回执的银行退回」。
+任一项不足则整单保持 `pending`，返回 `409 RECONCILIATION_QUOTA_SHORT`（`shortfalls`
+给出每项的上限、已用、剩余与请求额）：
+
+```bash
+curl -X POST http://127.0.0.1:8000/api/reconciliations/reco_xxx/confirm \
+  -H 'Content-Type: application/json' \
+  -H 'X-Actor-Org: alliance' -H 'X-Actor-Role: admin' \
+  -d '{"idempotency_key":"confirm-1"}'
+```
+
+确认后明细行的 `valid_cents` 计入额度；`GET /api/reconciliations/{id}/reductions`
+返回该单全部冲减记录，`GET /api/reconciliations/{id}` 的 `reductions` 同样内联。
+
+### 9.3 降额与银行退回的冲减
+
+已确认的原单长期保留。票据降额或原有回执接口收到银行退回时，**只有**相应票据/到账回执
+的当前有效核销超出新上限才冲减：
+
+- 超额部分从**最近确认且仍用着该项额度**的核销单开始，依次向前扣，直到达标；
+- 每笔冲减同时从同一核销单**另一份明细**释放等额额度，从那份明细的**末行向前**扣，
+  只扣仍有效的部分；
+- 每条冲减记录都携带 `cause_kind`/`cause_ref`/`cause_event_seq` 与 `cause`（更正前后的
+  金额，或该回执的到账/已退回/新上限），以及两侧各减了哪些行：
+  `quota_lines`（被扣的额度侧）与 `release_lines`（释放的另一侧）；
+- 另一侧释放出来的额度可供后续申请；
+- 票据以后调高或收到一笔新到账时，已冲减的核销金额**不会自行恢复**。
+
+银行退回沿用 §8.4 的接口，只是引用原到账回执的 `return` 回执现在会同时触发冲减；
+返回体中新增 `reconciliation` 块（`event_seq`、`referenced_receipt_no`、`reductions`、
+`released_cents`）。退回记录与冲减在同一写事务内一起生效。
+
+### 9.4 并发、顺序与持久化
+
+财务确认、票据更正、银行退回都在同一 `Storage.lock` + `BEGIN IMMEDIATE` 写事务内完成，
+且每次写操作在 `reconciliation_events` 中取得一个全局递增 `seq`。因此任意并发结果都能
+按一个完整的「先发生什么、后发生什么」顺序解释全部核销金额；退回与其导致的冲减共享同一
+`event_seq`。核销写操作带操作号（`idempotency_key`）：成功操作原样重送返回当时结果，
+同号改内容返回 `409 IDEMPOTENCY_CONFLICT`。重启后可继续查询原单、当前有效明细与冲减记录。
+
+新增表：`expenditure_tickets`、`expenditure_ticket_corrections`、
+`expenditure_reconciliations`、`expenditure_reconciliation_lines`、
+`expenditure_reductions`、`expenditure_reduction_lines`、`reconciliation_events`。
+
+### 9.5 权限
+
+- 票据登记与核销确认：`role=admin`（联盟财务）；否则 `403 FINANCE_ADMIN_REQUIRED`；
+- 机构只可读取本机构的票据与核销单；读取他机构返回 `403`；
+- 财务可查看全部，`GET /api/reconciliation/overview` 额外给出票据、待审、已确认、
+  冲减与历史事件全景（机构访问返回 `403 FINANCE_ONLY`）。
+
+### 9.6 复跑示例
+
+```bash
+# 在全新库上直接跑完整核销剧本
+python3 -m grant_settlement.reconciliation_demo --db /tmp/grant-reconciliation.db
+
+# 或用 --seed 启动 HTTP 服务后，对着服务复跑
+python3 app.py --seed --port 8000 --db /tmp/reco-http.db &
+python3 -m grant_settlement.reconciliation_demo --check-url http://127.0.0.1:8000
+
+# 新增测试
+python3 -m unittest grant_settlement.tests.test_reconciliation -v
+
+# 全部测试
+./scripts/run_tests.sh
+```
+
+剧本在既有签核与拨付记录上办成一笔核销（先显示待审不占额度，再确认），随后：
+
+1. 第二笔已确认核销；
+2. 银行退回 300 分，回执上限从 1200 降到 900，只冲减超出部分，并释放同一单票据侧 300 分
+   （末行向前）；
+3. 票据从 800 降到 600，再冲减最近确认单据的票据侧 100 分并释放其回执侧 100 分；
+4. 票据再调高到 900，已冲减金额不恢复；
+5. 展示机构视角只看到本机构票据、财务专属读取受限，以及总览与历史事件。
